@@ -1,5 +1,5 @@
-crewai
-crewai[google-genai]
+crewai[google-genai]>=0.100.0
+pydantic
 load_dotenv
 crewai_tools
 python-dotenv 
