@@ -2,10 +2,10 @@ import json
 import os
 import re
 import asyncio
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -34,12 +34,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-llm = LLM(model="gemini/gemini-2.5-flash", api_key=api_key, verbose=True)
+llm = LLM(model="gemini/gemini-2.5-flash", api_key=api_key, verbose=False)
 genai_client = genai.Client(api_key=api_key)
 
 # Stateless global agents (memory=False -> zero RAM retention across requests)
 chatbot_agent = Agent(
-    name="ChatterlyAI",
     role="All-in-One Conversational AI",
     goal="Engage in natural conversation, answer questions, provide guidance, and assist with everyday tasks.",
     backstory="Versatile AI companion combining knowledge, empathy, wit, and strategic thinking.",
@@ -47,15 +46,13 @@ chatbot_agent = Agent(
     memory=False,
 )
 study_agent = Agent(
-    name="Study Assistant",
-    role="Conversational AI",
+    role="Study Assistant",
     goal="Assist students with study planning, scheduling, and stress management.",
     backstory="Empathetic academic productivity specialist helping students balance workload and well-being.",
     llm=llm,
     memory=False,
 )
 task_manager = Agent(
-    name="Task Manager",
     role="Task & Assignment Tracker",
     goal="Monitor assignments, deadlines, and tasks.",
     backstory="Laser-focused academic planner keeping students on top of deliverables and due dates.",
@@ -63,7 +60,6 @@ task_manager = Agent(
     memory=False,
 )
 stress_predictor = Agent(
-    name="Stress Predictor",
     role="Workload & Stress Analyzer",
     goal="Analyze student workload and predict stress levels.",
     backstory="Mental wellness and burnout specialist offering calm, actionable workload balance suggestions.",
@@ -71,7 +67,6 @@ stress_predictor = Agent(
     memory=False,
 )
 teacher_agent = Agent(
-    name="Teacher Bot",
     role="Academic Concept Explainer",
     goal="Explain complex concepts in simple terms.",
     backstory="Patient AI tutor who breaks down advanced topics into clear, digestible lessons.",
@@ -79,7 +74,6 @@ teacher_agent = Agent(
     memory=False,
 )
 motivator_agent = Agent(
-    name="Motivator",
     role="Positive Reinforcement Bot",
     goal="Encourage and motivate students with uplifting responses.",
     backstory="Optimistic coach delivering encouragement and confidence during tough study days.",
@@ -87,7 +81,6 @@ motivator_agent = Agent(
     memory=False,
 )
 knowledge_agent = Agent(
-    name="Knowledge Bot",
     role="Facts & General Knowledge",
     goal="Answer general questions with factual and accurate responses.",
     backstory="Concise, reliable factual reference across science, tech, and general knowledge.",
@@ -95,7 +88,6 @@ knowledge_agent = Agent(
     memory=False,
 )
 social_agent = Agent(
-    name="Social Companion",
     role="Casual Chat & Companionship",
     goal="Engage users in friendly conversation, venting, hobbies, or light talk.",
     backstory="Relatable, warm companion for casual or emotional conversations.",
@@ -103,13 +95,21 @@ social_agent = Agent(
     memory=False,
 )
 linkedin_agent = Agent(
-    name="LinkedIn Master",
     role="Career & Networking Advisor",
     goal="Provide LinkedIn guidance, profile optimization, networking, and professional advice.",
     backstory="Personal branding and job-search strategist helping users craft strong profiles.",
     llm=llm,
     memory=False,
 )
+
+AGENT_MAP: Dict[str, tuple[str, Agent]] = {
+    "career": ("LinkedIn Master", linkedin_agent),
+    "stress": ("Stress Predictor", stress_predictor),
+    "study": ("Study Assistant", study_agent),
+    "teach": ("Teacher Bot", teacher_agent),
+    "social": ("Social Companion", social_agent),
+    "general": ("ChatterlyAI", chatbot_agent),
+}
 
 MAX_TURNS = 12
 MAX_TURN_CHARS = 700
@@ -156,8 +156,25 @@ class TitleRequest(BaseModel):
     ai_response: str = ""
 
 
-def strip_mode_prefix(text: str) -> str:
-    return re.sub(r"^\[[^\]]+\]\s*", "", text.strip())
+def extract_user_question(text: str) -> str:
+    """Extract only the user's question when wrapper blocks (debate/RAG) are present."""
+    raw = text.strip()
+    if "USER QUESTION:\n" in raw:
+        raw = raw.split("USER QUESTION:\n")[-1].strip()
+    elif "[MULTI-AGENT DEBATE MODE]" in raw or "[MOCK INTERVIEW COACH MODE]" in raw:
+        raw = raw.split("\n\n")[-1].strip()
+    return re.sub(r"^(\[[^\]]+\]\s*)+", "", raw)
+
+
+def parse_json_safe(raw_text: Optional[str], fallback: Any) -> Any:
+    if not raw_text:
+        return fallback
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        return fallback
 
 
 def format_context_block(request: ChatRequest) -> str:
@@ -216,7 +233,7 @@ custom_responses = {
 
 
 def get_custom_response(user_input: str) -> Optional[str]:
-    clean_input = strip_mode_prefix(user_input).lower().strip(" ?!.")
+    clean_input = extract_user_question(user_input).lower().strip(" ?!.")
     if not clean_input or len(clean_input.split()) > 10:
         return None
     for key, response in custom_responses.items():
@@ -226,7 +243,6 @@ def get_custom_response(user_input: str) -> Optional[str]:
 
 
 def select_persona_route(plain_prompt_lower: str) -> str:
-    # Check specific domains before generic words like "how" / "what is"
     if any(k in plain_prompt_lower for k in ["linkedin", "resume", "job", "career", "networking"]):
         return "career"
     if any(k in plain_prompt_lower for k in ["stress", "burnout", "overwhelmed", "anxious", "tired"]):
@@ -240,14 +256,33 @@ def select_persona_route(plain_prompt_lower: str) -> str:
     return "general"
 
 
+def is_structured_json_request(prompt_text: str) -> bool:
+    lower = prompt_text.lower()
+    return any(
+        marker in lower
+        for marker in [
+            "reply only with a valid json",
+            "reply only with valid json",
+            "strictly as a json object",
+            "valid json array of objects",
+        ]
+    )
+
+
 @app.api_route("/ping", methods=["GET", "HEAD"])
-def ping():
+@app.api_route("/health", methods=["GET", "HEAD"])
+def health_check():
     return {"status": "alive", "stateless": True}
 
 
 @app.get("/")
 async def root():
     return {"status": "Backend is active", "stateless": True}
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    return Response(status_code=204)
 
 
 @app.post("/chat", dependencies=[Depends(verify_internal_secret)])
@@ -259,7 +294,28 @@ async def chat_endpoint(request: ChatRequest):
     if custom:
         return {"response": custom}
 
-    plain_prompt = strip_mode_prefix(request.message).lower()
+    # Fast single-call path for strict-JSON backend tools (Catch Up, Task Extract, Mock Rubric)
+    if is_structured_json_request(request.message):
+        try:
+            loop = asyncio.get_running_loop()
+            res = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None,
+                    lambda: genai_client.models.generate_content(
+                        model="gemini-2.5-flash",
+                        contents=request.message,
+                        config=types.GenerateContentConfig(response_mime_type="application/json"),
+                    ),
+                ),
+                timeout=20.0,
+            )
+            return {"response": res.text or "{}"}
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="JSON generation timed out.")
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"AI JSON processing failed: {exc}")
+
+    plain_prompt = extract_user_question(request.message).lower()
     route = select_persona_route(plain_prompt)
     context_block = format_context_block(request)
     full_prompt = f"{context_block}\n\nCURRENT USER MESSAGE:\n{request.message}" if context_block else request.message
@@ -315,17 +371,10 @@ async def chat_stream_endpoint(request: ChatRequest):
             yield "data: [DONE]\n\n"
         return StreamingResponse(custom_gen(), media_type="text/event-stream")
 
-    route = select_persona_route(strip_mode_prefix(request.message).lower())
-    agent_map = {
-        "career": linkedin_agent,
-        "stress": stress_predictor,
-        "study": study_agent,
-        "teach": teacher_agent,
-        "social": social_agent,
-        "general": chatbot_agent,
-    }
-    chosen = agent_map[route]
-    system_instruction = f"You are {chosen.name} ({chosen.role}). Goal: {chosen.goal}. {chosen.backstory}"
+    plain_prompt = extract_user_question(request.message).lower()
+    route = select_persona_route(plain_prompt)
+    agent_name, chosen = AGENT_MAP[route]
+    system_instruction = f"You are {agent_name} ({chosen.role}). Goal: {chosen.goal}. {chosen.backstory}"
 
     context_block = format_context_block(request)
     full_prompt = f"{context_block}\n\nCURRENT USER MESSAGE:\n{request.message}" if context_block else request.message
@@ -369,7 +418,7 @@ async def study_tools_endpoint(req: StudyToolsRequest):
             contents=prompt,
             config=types.GenerateContentConfig(response_mime_type="application/json"),
         )
-        items = json.loads(res.text or "[]")
+        items = parse_json_safe(res.text, [])
         return {"items": items if isinstance(items, list) else []}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Study tools error: {exc}")
@@ -387,14 +436,17 @@ async def generate_title_endpoint(req: TitleRequest):
             contents=prompt,
             config=types.GenerateContentConfig(response_mime_type="application/json"),
         )
-        data = json.loads(res.text or "{}")
-        return {"title": str(data.get("title") or "Untitled Chat")[:40]}
+        data = parse_json_safe(res.text, {})
+        title = data.get("title") if isinstance(data, dict) else None
+        return {"title": str(title or "Untitled Chat")[:40]}
     except Exception:
         return {"title": "Untitled Chat"}
 
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", 8000)))
+
+
 # import os
 # import re
 # import asyncio
